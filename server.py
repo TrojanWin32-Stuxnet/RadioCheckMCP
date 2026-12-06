@@ -1,3 +1,11 @@
+"""Radio Check: an MCP server with a direct line to Arma Reforger's Enfusion Workbench.
+
+wb_* tools talk to a running Workbench over its NET API.
+game_* tools read the game's own (packed) files through Workbench, using the bridge scripts.
+map_* tools read and edit the world open in the World Editor; every edit is one undo step, and nothing is saved.
+mod_*, docs_* and log tools only read files, so they work with Workbench closed.
+"""
+
 import asyncio
 import hashlib
 import json
@@ -19,7 +27,6 @@ from pydantic import Field
 from docs import ApiDocs, ScriptIndex, check_script, script_classes
 from netapi import WorkbenchClient, WorkbenchError
 from script_store import open_snapshot, read_catalog, rebuild_snapshot
-
 
 def default_profile() -> Path:
     documents = Path.home() / "Documents"
@@ -57,6 +64,7 @@ async def call_workbench(api_func: str, params: dict | None = None) -> dict:
 
 
 async def call_bridge(api_func: str, params: dict, bridge_file: str, busy_hint: str = "") -> dict:
+    """Call one of our own handlers from bridge/, saying how to install it if Workbench doesn't know it."""
     try:
         return await workbench.call(api_func, params)
     except WorkbenchError as e:
@@ -108,12 +116,14 @@ def _read_session(log: Path, mtime_ns: int, size: int) -> tuple:
     active = next((p for p, packed in available.items() if not packed and (not loaded or p in loaded)), None)
     return version, active, tuple((p, guid, available.get(p)) for p, guid in loaded.items())
 
+
 def session_facts() -> tuple:
     log = console_log()
     if log:
         stat = log.stat()
         return _read_session(log, stat.st_mtime_ns, stat.st_size)
     return None, None, ()
+
 
 def open_project_dir() -> Path | None:
     project = session_facts()[1]
@@ -122,8 +132,10 @@ def open_project_dir() -> Path | None:
         return root if root.is_dir() else None
     return None
 
-def mod_dir() -> Path:
 
+def mod_dir() -> Path:
+    """The mod being worked on: ENFUSION_MOD_DIR, else the project Workbench last opened,
+    else the most recently changed addon."""
     if configured := os.environ.get("ENFUSION_MOD_DIR"):
         return Path(configured)
     if project := open_project_dir():
@@ -199,9 +211,13 @@ def api_docs() -> ApiDocs:
     return _api_docs
 
 
+# --- Live Workbench (NET API) ---------------------------------------------------------
+
 
 @mcp.tool(annotations=READ_ONLY)
 async def wb_status() -> dict[str, Any]:
+    """Check that Workbench is running and reachable, and whether its scripts compiled.
+    Call this first: every other wb_* tool needs Workbench open with the NET API on."""
     return await call_workbench("IsWorkbenchRunning")
 
 
@@ -215,6 +231,7 @@ async def wb_open_resource(
         ),
     ],
 ) -> dict[str, Any]:
+    """Open a resource (prefab, world, config, script...) in its Workbench editor."""
     return await call_workbench("OpenResource", {"ResourceName": resource_name})
 
 
@@ -387,6 +404,7 @@ async def wb_evaluate_script(
     return result
 
 
+# --- The game's own files (through Workbench and bridge/RadioCheck_Files.c) ----------------
 
 GAME_CHUNK_BYTES = 150_000  # per call; Workbench drops replies over 512 KB, and JSON escaping adds some
 GAME_MAX_BYTES = 5_000_000
@@ -446,6 +464,7 @@ async def resolve_game_file(path: str) -> tuple[str, str | None]:
 
 
 async def read_game_text(path: str) -> str:
+    """The whole file, fetched in chunks that end on line breaks."""
     chunks, offset = [], 0
     while True:
         reply = await call_bridge(
@@ -486,6 +505,9 @@ async def game_read_file(
                           "e.g. 'void OnDamage'. All matching line numbers are listed too."),
     ] = None,
 ) -> dict[str, Any]:
+    """Read a file from the game itself, as Workbench loads it: base-game and engine scripts, prefabs, configs and
+    any loaded mod's files. Use it to see how Bohemia implemented a class or method before calling or overriding it.
+    Lines come numbered. Needs bridge/RadioCheck_Files.c in the open project."""
     resolved, from_class = await resolve_game_file(path)
     lines = (await read_game_text(resolved)).splitlines()
     result: dict[str, Any] = {"path": resolved}
@@ -564,6 +586,9 @@ async def game_list_files(
         result["note"] = "More match than were returned. Narrow it with contains or a deeper folder, or raise limit."
     return result
 
+
+# --- The map in the World Editor (through bridge/RadioCheck_Map.c) --------------------------
+
 MAP_BRIDGE = "RadioCheck_Map.c"
 NO_WORLD = "No world is open in Workbench's World Editor. Open one there first."
 ENTITY_ID = re.compile(r"0x([0-9A-Fa-f]{8})([0-9A-Fa-f]{8})")
@@ -579,6 +604,7 @@ def signed32(value: int) -> int:
 
 
 def entity_ref(entity: str) -> tuple[str, int, int]:
+    """The bridge looks entities up by name, or by ID when the name is empty."""
     entity = entity.strip()
     if match := ENTITY_ID.fullmatch(entity):
         return "", signed32(int(match[1], 16)), signed32(int(match[2], 16))
@@ -627,7 +653,8 @@ def entity_rows(reply: dict) -> list[dict]:
 
 @mcp.tool(annotations=READ_ONLY)
 async def map_status() -> dict[str, Any]:
-#Check what entities are loaded, world, etc.
+    """What Workbench's World Editor has open: the world file, how many entities it has, how many are selected,
+    the layer new entities go into, and the terrain's extent. Needs bridge/RadioCheck_Map.c."""
     reply = await call_bridge("RadioCheck_MapInfo", {}, MAP_BRIDGE)
     if not reply.get("open"):
         return {"open": False, "note": NO_WORLD}
@@ -663,6 +690,9 @@ async def map_find_entities(
     selected_only: Annotated[bool, Field(description="Only look at what's selected in the World Editor")] = False,
     limit: Annotated[int, Field(ge=1, le=1000)] = 50,
 ) -> dict[str, Any]:
+    """Find entities in the world open in the World Editor, with their ID, name, class, prefab, position and layer.
+    Use the ID (or name) with map_get_entity, map_set_property, map_select or map_delete_entities.
+    Needs bridge/RadioCheck_Map.c."""
     params: dict[str, Any] = {
         "name": (name or "").lower(), "type": (type or "").lower(), "useNear": near is not None,
         "near": "", "nearXZ": False, "radius": radius, "selectedOnly": selected_only, "limit": limit,
@@ -686,6 +716,10 @@ async def map_get_entity(
         bool, Field(description="Also list inherited and default values, not just explicitly set ones")
     ] = False,
 ) -> dict[str, Any]:
+    """Show one entity in the open world: class, prefab, position, layer, parent, and its properties and its
+    components' properties. By default only explicitly set values are listed, not class defaults: for the entity,
+    the ones set in the map; for its components, the ones the map or the prefab sets. Property names are what
+    map_set_property takes. Needs bridge/RadioCheck_Map.c."""
     reply = await call_map("RadioCheck_MapEntity", {**entity_fields(entity), "allProperties": all_properties})
     if not reply.get("found"):
         raise ToolError(f"No entity '{entity}' in the open world. Use map_find_entities to look it up.")
@@ -808,6 +842,8 @@ async def map_select(
         result["not_found"] = missing
     return result
 
+
+# --- Mod files and logs (no Workbench needed) --------------------------------------------
 
 
 @mcp.tool(annotations=READ_ONLY)
